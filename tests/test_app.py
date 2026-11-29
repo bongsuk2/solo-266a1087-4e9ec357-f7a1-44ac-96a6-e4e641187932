@@ -15,7 +15,7 @@ import time
 import unittest
 
 from walreclaim.app import create_app
-from walreclaim.db import MigrationError, Store
+from walreclaim.db import MigrationCancelled, MigrationError, Store
 
 
 class Base(unittest.TestCase):
@@ -290,6 +290,7 @@ class TestMigrationBehaviour(Base):
         body = response.get_data(as_text=True)
         self.assertIn("迁出失败", body)
         self.assertIn("继续使用原读事务", body)
+        self.assertIn("上次迁出未完成", body)
         session = store.get_session(token)
         self.assertTrue(session.in_tx)
         self.assertIsNone(session.snapshot_path)
@@ -320,6 +321,196 @@ class TestMigrationBehaviour(Base):
         session.migrate()
         with self.assertRaises(MigrationError):
             session.migrate()
+
+
+class TestCloseMigrationRace(Base):
+    """Closing a report while its snapshot is being migrated."""
+
+    def _start_slow_migration(self, client, token):
+        """Run a migration on a worker thread and wait until it is mid-copy."""
+        store = client.application.config["STORE"]
+        session = store.get_session(token)
+        result: dict = {}
+
+        def run():
+            try:
+                result["path"] = session.migrate()
+            except BaseException as exc:  # pragma: no cover - diagnostic
+                result["error"] = exc
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if session.migrating:
+                break
+            time.sleep(0.005)
+        self.assertTrue(session.migrating, "migration did not start")
+        return worker, result
+
+    def _snapshot_files(self):
+        return sorted(
+            n for n in os.listdir(self.export_dir) if n.endswith(".sqlite")
+        )
+
+    def test_close_while_migrating_publishes_nothing(self):
+        store = self.make_store(batch_size=5, batch_delay=0.05)
+        client = self.make_client(store)
+        token = self.open_report(client)
+        worker, result = self._start_slow_migration(client, token)
+
+        close = client.post(f"/report/{token}/close", follow_redirects=True)
+        self.assertIn("原链接已失效", close.get_data(as_text=True))
+        # The close releases the read transaction immediately, without
+        # waiting for the whole snapshot copy to finish.
+        self.assertEqual(store.open_pin_count(), 0)
+        self.assertNotIn(token, [s["token"] for s in store.live_sessions()])
+
+        worker.join(timeout=10)
+        self.assertFalse(worker.is_alive())
+        self.assertIsInstance(result.get("error"), MigrationCancelled)
+        # Nothing was published: no downloadable file, no restorable link.
+        self.assertEqual(self._snapshot_files(), [])
+        self.assertEqual(client.get(f"/report/{token}").status_code, 404)
+        self.assertEqual(client.get(f"/report/{token}/snapshot").status_code, 404)
+
+        # A restart must not bring the link back either.
+        fresh = self.make_client(Store(self.db_path, self.export_dir))
+        self.assertEqual(fresh.get(f"/report/{token}").status_code, 404)
+        self.assertEqual(fresh.get(f"/report/{token}/snapshot").status_code, 404)
+        self.assertIn("没有对应的打开会话", fresh.get(f"/report/{token}").get_data(as_text=True))
+
+    def test_close_after_publish_keeps_link_and_hides_from_list(self):
+        store = self.make_store()
+        client = self.make_client(store)
+        token = self.open_report(client)
+        response = client.post(f"/report/{token}/migrate", follow_redirects=False)
+        self.assertEqual(response.status_code, 302)
+
+        close = client.post(f"/report/{token}/close", follow_redirects=True)
+        self.assertIn("已从值班列表移除", close.get_data(as_text=True))
+        self.assertIn("仍在原链接可访问", close.get_data(as_text=True))
+
+        # Off the watch list ...
+        self.assertNotIn(token, [s["token"] for s in store.live_sessions()])
+        # ... but the link keeps paging and downloading.
+        page = client.get(f"/report/{token}?page=2")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("第 2 / 6 页", page.get_data(as_text=True))
+        page.close()
+        download = client.get(f"/report/{token}/snapshot")
+        self.assertEqual(download.status_code, 200)
+        download.close()
+
+        # Visiting the link or downloading must not re-list the report.
+        self.assertNotIn(token, [s["token"] for s in store.live_sessions()])
+        self.assertNotIn(
+            token,
+            [s["token"] for s in store.live_sessions() if s["migrated"]],
+        )
+        index = client.get("/").get_data(as_text=True)
+        self.assertNotIn("关闭报表", index)
+
+    def test_migrate_during_race_reports_cancellation_not_failure(self):
+        store = self.make_store(batch_size=5, batch_delay=0.05)
+        client = self.make_client(store)
+        token = self.open_report(client)
+        worker, result = self._start_slow_migration(client, token)
+        store.drop_session(token)
+        worker.join(timeout=10)
+        self.assertIsInstance(result.get("error"), MigrationCancelled)
+        self.assertEqual(self._snapshot_files(), [])
+
+        # A second migrate on the dead link is rejected as closed, not as a
+        # failure that leaves a usable read transaction.
+        response = client.post(f"/report/{token}/migrate", follow_redirects=True)
+        self.assertIn("已关闭", response.get_data(as_text=True))
+
+    def test_close_releases_tx_before_snapshot_finishes(self):
+        store = self.make_store(batch_size=5, batch_delay=0.05)
+        client = self.make_client(store)
+        token = self.open_report(client)
+        for i in range(30):
+            store.add_reading(
+                equipment_id=1,
+                value=i,
+                unit="bar",
+                taken_at="2026-11-29T10:00:00Z",
+                note="",
+                recorded_by="op",
+            )
+        worker, result = self._start_slow_migration(client, token)
+        mid = store.checkpoint_truncate()
+        self.assertTrue(mid["busy"])
+        self.assertFalse(mid["truncated"])
+        store.drop_session(token)
+        # The pinned transaction is gone right away; truncation succeeds.
+        self.assertTrue(store.checkpoint_truncate()["truncated"])
+        worker.join(timeout=10)
+        self.assertIsInstance(result.get("error"), MigrationCancelled)
+        self.assertEqual(self._snapshot_files(), [])
+
+    def test_paging_and_writes_work_before_close_during_migration(self):
+        store = self.make_store(batch_size=5, batch_delay=0.05)
+        client = self.make_client(store)
+        token = self.open_report(client)
+        worker, result = self._start_slow_migration(client, token)
+
+        page = client.get(f"/report/{token}?page=3")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("正在迁出快照", page.get_data(as_text=True))
+        add = client.post(
+            "/readings",
+            data={
+                "equipment_id": "2",
+                "value": "12.5",
+                "unit": "bar",
+                "taken_at": "2026-11-29T11:00",
+            },
+            follow_redirects=True,
+        )
+        self.assertIn("读数已录入", add.get_data(as_text=True))
+        correct = client.post(
+            "/readings/1/correct",
+            data={"value": "13.5"},
+            follow_redirects=True,
+        )
+        self.assertIn("已补正", correct.get_data(as_text=True))
+
+        worker.join(timeout=10)
+        self.assertNotIn("error", result)
+        self.assertTrue(os.path.isfile(result["path"]))
+
+    def test_failed_migration_after_close_does_not_resurrect(self):
+        store = self.make_store(simulate_export_failure=True)
+        client = self.make_client(store)
+        token = self.open_report(client)
+        client.post(f"/report/{token}/close", follow_redirects=True)
+        response = client.post(f"/report/{token}/migrate", follow_redirects=True)
+        self.assertIn("已关闭", response.get_data(as_text=True))
+        self.assertEqual(self._snapshot_files(), [])
+        self.assertEqual(client.get(f"/report/{token}").status_code, 404)
+
+    def test_restored_snapshot_link_never_reenters_watch_list(self):
+        store = self.make_store()
+        client = self.make_client(store)
+        token = self.open_report(client)
+        client.post(f"/report/{token}/migrate", follow_redirects=True)
+        # Simulate a restart: a fresh store knows nothing in memory.
+        fresh_store = Store(self.db_path, self.export_dir)
+        self.addCleanup(fresh_store.close)
+        fresh = self.make_client(fresh_store)
+        self.assertIn("读快照已迁出", fresh.get(f"/report/{token}?page=1").get_data(as_text=True))
+        download = fresh.get(f"/report/{token}/snapshot")
+        self.assertEqual(download.status_code, 200)
+        download.close()
+        self.assertEqual(fresh_store.live_sessions(), [])
+        self.assertEqual(fresh_store.open_pin_count(), 0)
+
+        # Closing a restored link leaves the published snapshot in place.
+        response = fresh.post(f"/report/{token}/close", follow_redirects=True)
+        self.assertIn("仍在原链接可访问", response.get_data(as_text=True))
+        self.assertEqual(fresh.get(f"/report/{token}?page=1").status_code, 200)
 
 
 class TestMaintenancePages(Base):

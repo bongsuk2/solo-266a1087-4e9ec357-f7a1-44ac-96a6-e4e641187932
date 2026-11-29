@@ -36,7 +36,7 @@ WALRECLAIM_DB=$PWD/data/walreclaim.sqlite python -m walreclaim
 | `POST /reports` | 打开报表：固定一个读事务，`scope=all` 或 `eq:<id>` |
 | `GET /report/<token>?page=N` | 分页查看报表；迁出后同一链接继续翻页 |
 | `POST /report/<token>/migrate` | 迁出该报表的读快照并尝试截断 WAL |
-| `POST /report/<token>/close` | 直接关闭报表，释放读事务 |
+| `POST /report/<token>/close` | 关闭报表，立即释放读事务（迁出中则取消迁出、不留快照） |
 | `GET /report/<token>/snapshot` | 下载迁出的快照 `.sqlite` |
 | `GET /maintenance` | WAL 维护页：截断、重试、查看固定事务、压测 WAL 增长 |
 | `POST /maintenance/checkpoint` | 手动执行 `PRAGMA wal_checkpoint(TRUNCATE)` |
@@ -58,6 +58,19 @@ WALRECLAIM_DB=$PWD/data/walreclaim.sqlite python -m walreclaim
 
 **迁出失败。** 临时文件删除，原读事务保持不动，报表页提示“继续使用原读事务”，
 翻页和录入都不受影响。可用 `WALRECLAIM_SIMULATE_EXPORT_FAILURE=1` 演练这条路径。
+
+**关闭与迁出的竞态。** 关闭报表会立即释放读事务，不等待正在进行的整份快照写完。
+关闭与迁出在发布快照的那一刻按锁排序，结果是二者之一，不会出现“原链接先失效、
+随后又能打开”：
+- 关闭先到（快照尚未发布）：本次迁出不落地任何文件，链接随即失效，重启后也
+  无法恢复；迁出请求返回“报表已关闭/迁出已取消”，而不是“仍可用原读事务”。
+- 迁出先完成（快照已发布）：关闭只把报表移出值班列表，原链接仍可翻页、下载，
+  访问该链接或下载快照也不会让它重新出现在列表里。
+- 可由维护页或台账的“移出列表”按钮移除已迁出报表。
+
+迁出期间、报表关闭之前，翻页、设备读数录入与补正都照常工作。页面会用不同
+提示区分“报表已关闭”和“迁出失败”：未关闭的报表遇到迁出失败时继续用原读事务
+翻页。
 
 **截断结果。** 迁出成功后会立即尝试 `wal_checkpoint(TRUNCATE)`：
 - 没有其他读事务：WAL 截断为 0 字节，报表页显示“WAL 截断成功”；
@@ -96,4 +109,5 @@ python -m unittest discover -s tests -v
 ```
 
 覆盖：录入 / 非法录入 / 补正、分页、读事务固定 WAL、迁出释放事务、
-迁出期间并发翻页与写入、迁出失败保留原事务、受阻截断与重试、快照下载与重启恢复。
+迁出期间并发翻页与写入、迁出失败保留原事务、关闭与迁出的竞态（关闭先到不留下
+快照、迁出先完成则链接继续可用且不重回列表）、受阻截断与重试、快照下载与重启恢复。

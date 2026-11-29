@@ -102,6 +102,19 @@ class MigrationError(RuntimeError):
     """Raised when a read snapshot could not be migrated out."""
 
 
+class MigrationCancelled(MigrationError):
+    """Raised when a report was closed while its snapshot was being migrated.
+
+    This is deliberately a ``MigrationError`` subclass so callers that only
+    care about "the migration did not complete" keep working, while the UI can
+    tell an operator-initiated close apart from an export failure.
+    """
+
+
+class MigrationBusy(MigrationError):
+    """Raised when another migration for the same report is already running."""
+
+
 class SessionGone(LookupError):
     """Raised when a report token no longer refers to a live session."""
 
@@ -158,6 +171,13 @@ class Store:
         self.simulate_export_failure = bool(simulate_export_failure)
         self._lock = threading.RLock()
         self._sessions: dict[str, ReportSession] = {}
+        # Tokens explicitly closed by the operator in this process.  Used only
+        # to tell "you closed this report" apart from "unknown link" when the
+        # report had no published snapshot, so the UI can name the right
+        # reason.  A close that raced an in-flight migration lands here too:
+        # such a close publishes nothing, so the token stays dead.  Bounded so
+        # a long-running server does not accumulate tokens forever.
+        self._closed_tokens: dict[str, None] = {}
         # A long-lived idle connection mirrors a server process that keeps the
         # database open.  Without it SQLite would delete the WAL file as soon
         # as the last short-lived connection closes, making WAL growth
@@ -193,6 +213,7 @@ class Store:
             conn.executescript(SCHEMA)
         finally:
             conn.close()
+        self._cleanup_stale_migrations()
         with self._lock:
             if self._holder is None:
                 holder = self.connect()
@@ -207,6 +228,19 @@ class Store:
             holder, self._holder = self._holder, None
         if holder is not None:
             holder.close()
+
+    def _cleanup_stale_migrations(self) -> None:
+        """Remove half-written snapshot files left by an interrupted export.
+
+        Only ``.migrating-*`` temporaries are touched; published
+        ``<token>.sqlite`` files are the durable artefacts and must survive a
+        restart.
+        """
+        for path in self.export_dir.glob(".migrating-*.sqlite"):
+            try:
+                path.unlink()
+            except OSError:
+                pass
 
     def seed_demo_data(self, reading_count: int = 800) -> None:
         """Populate demo equipment/readings once, so the page is usable."""
@@ -397,10 +431,13 @@ class Store:
 
         SQLite reports ``(busy, log_frames, checkpointed_frames)``.  A busy
         result means some reader still pins frames, so the WAL cannot be
-        truncated yet.
+        truncated yet.  The normal 5 s busy timeout would make this call wait
+        for a concurrent migration to finish, which defeats the purpose of a
+        quick status check, so it is disabled for this connection.
         """
         conn = self.connect()
         try:
+            conn.execute("PRAGMA busy_timeout = 0")
             busy, log_frames, checkpointed = conn.execute(
                 "PRAGMA wal_checkpoint(TRUNCATE)"
             ).fetchone()
@@ -438,19 +475,22 @@ class Store:
         return session
 
     def get_session(self, token: str) -> "ReportSession | None":
-        """Look up a live session, restoring a migrated one from disk."""
+        """Look up a live session, restoring a migrated one from disk.
+
+        Restored sessions are deliberately *not* re-added to ``_sessions``:
+        they no longer pin anything, so they must not reappear on the watch
+        list just because someone opened the old link or downloaded the
+        snapshot.  Only the migration that publishes a snapshot registers the
+        migrated session, so it stays visible (and downloadable) until the
+        operator closes it.
+        """
         if not TOKEN_RE.fullmatch(token or ""):
             return None
         with self._lock:
             session = self._sessions.get(token)
             if session is not None:
                 return session
-        restored = ReportSession.restore(self, token)
-        if restored is None:
-            return None
-        with self._lock:
-            # Another request may have restored it concurrently.
-            return self._sessions.setdefault(token, restored)
+        return ReportSession.restore(self, token)
 
     def require_session(self, token: str) -> "ReportSession":
         session = self.get_session(token)
@@ -459,11 +499,35 @@ class Store:
         return session
 
     def drop_session(self, token: str) -> "ReportSession | None":
+        """Close a report and take it off the watch list.
+
+        The session is closed *before* it leaves the registry so a request
+        racing with the close can never observe "no session and no snapshot"
+        and then find the link alive again once an in-flight migration
+        publishes.  After ``close()`` returns, a concurrent migration can no
+        longer publish (and one that already published is already on disk),
+        so the link's fate is fixed.
+        """
         with self._lock:
-            session = self._sessions.pop(token, None)
-        if session is not None:
-            session.close()
+            session = self._sessions.get(token)
+        if session is None:
+            # A migrated report restored from disk after a restart is not on
+            # the watch list, but closing its link must still work.
+            return ReportSession.restore(self, token)
+        session.close()
+        with self._lock:
+            if self._sessions.get(token) is session:
+                self._sessions.pop(token, None)
+            self._closed_tokens[token] = None
+            # Keep the marker list small; it only powers a UI hint.
+            while len(self._closed_tokens) > 1024:
+                self._closed_tokens.pop(next(iter(self._closed_tokens)))
         return session
+
+    def was_closed(self, token: str) -> bool:
+        """True if this process saw an explicit close for ``token``."""
+        with self._lock:
+            return token in self._closed_tokens
 
     def live_sessions(self) -> list[dict]:
         with self._lock:
@@ -515,6 +579,11 @@ class ReportSession:
         self.exported_at: str | None = None
         self.migrating = False
         self.last_error: str | None = None
+        # Explicitly closed (by an operator, or restored read-only from a
+        # published snapshot).  A migration that finishes after a close must
+        # publish nothing: no downloadable file, no restorable session.  So
+        # ``_closed`` is the single flag that decides the outcome of a race
+        # between close and publish.
         self._closed = False
         self._lock = threading.RLock()
 
@@ -539,20 +608,33 @@ class ReportSession:
             self._closed = False
 
     def describe(self) -> dict:
-        return {
-            "token": self.token,
-            "title": self.title,
-            "opened_at": self.opened_at,
-            "total_rows": self.total_rows,
-            "in_tx": self.in_tx,
-            "migrated": self.snapshot_path is not None,
-            "snapshot_path": str(self.snapshot_path) if self.snapshot_path else None,
-            "exported_at": self.exported_at,
-            "migrating": self.migrating,
-        }
+        with self._lock:
+            return {
+                "token": self.token,
+                "title": self.title,
+                "opened_at": self.opened_at,
+                "total_rows": self.total_rows,
+                "in_tx": self.in_tx,
+                "migrated": self.snapshot_path is not None,
+                "snapshot_path": (
+                    str(self.snapshot_path) if self.snapshot_path else None
+                ),
+                "exported_at": self.exported_at,
+                "migrating": self.migrating,
+                "last_error": self.last_error,
+            }
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
 
     def close(self) -> None:
-        """Release the read transaction (if any).  Idempotent."""
+        """Release the read transaction (if any).  Idempotent.
+
+        The read transaction is released immediately; an in-flight migration
+        is told to stop and will not publish a snapshot.  If the snapshot was
+        already published, it stays on disk and the link keeps working.
+        """
         with self._lock:
             self._closed = True
             self._release_tx_locked()
@@ -667,15 +749,20 @@ class ReportSession:
         """Copy this report's snapshot out and release the read transaction.
 
         Raises ``MigrationError`` on any failure; in that case the original
-        read transaction and every page of the report stay usable.
+        read transaction and every page of the report stay usable.  If the
+        report is closed while the copy is in flight the copy is abandoned and
+        ``MigrationCancelled`` is raised: nothing is published, so the link is
+        gone and no snapshot can be restored after a restart.
         """
         with self._lock:
             if self.snapshot_path is not None:
                 raise MigrationError("该报表的快照已经迁出")
+            if self.closed:
+                raise MigrationCancelled("报表已关闭，迁出已取消")
             if self.conn is None:
                 raise MigrationError("报表会话已关闭，无法迁出")
             if self.migrating:
-                raise MigrationError("该报表正在迁出，请稍候")
+                raise MigrationBusy("该报表正在迁出，请稍候")
             self.migrating = True
             self.last_error = None
 
@@ -694,28 +781,50 @@ class ReportSession:
                 raise MigrationError(
                     f"快照行数校验失败：导出 {exported} 行，预期 {self.total_rows} 行"
                 )
-            os.replace(tmp_path, final_path)
-            tmp_path = None
+
+            # Publish and release the pin atomically with respect to close().
+            # If a close won the race, the snapshot must not appear on disk:
+            # publish is the linearisation point, so either the link survives
+            # with a snapshot or it dies without one, never both.
+            with self._lock:
+                if self.closed:
+                    raise MigrationCancelled("报表已关闭，迁出已取消")
+                if self.conn is None:
+                    raise MigrationCancelled("原读事务已关闭，迁出已取消")
+                os.replace(tmp_path, final_path)
+                tmp_path = None
+                self.snapshot_path = final_path
+                self.exported_at = utcnow()
+                self._release_tx_locked()
+                self.migrating = False
+        except MigrationCancelled:
+            self._discard(tmp_path)
+            with self._lock:
+                self.migrating = False
+                self.last_error = "报表在迁出完成前已关闭，未保留快照"
+            raise
         except MigrationError:
             self._discard(tmp_path)
             with self._lock:
                 self.migrating = False
-                self.last_error = "快照迁出失败，报表继续使用原读事务"
+                self.last_error = (
+                    "报表在迁出完成前已关闭，未保留快照"
+                    if self.closed
+                    else "快照迁出失败，报表继续使用原读事务"
+                )
             raise
         except BaseException as exc:
             self._discard(tmp_path)
             with self._lock:
                 self.migrating = False
-                self.last_error = f"快照迁出失败，报表继续使用原读事务：{exc}"
+                if self.closed:
+                    self.last_error = "报表在迁出完成前已关闭，未保留快照"
+                else:
+                    self.last_error = (
+                        f"快照迁出失败，报表继续使用原读事务：{exc}"
+                    )
             raise MigrationError(str(exc)) from exc
 
-        # Finalisation: switch to the snapshot, then release the pin.  Both
-        # happen under the lock so no page can observe a half-open state.
-        with self._lock:
-            self.snapshot_path = final_path
-            self.exported_at = utcnow()
-            self._release_tx_locked()
-            self.migrating = False
         return final_path
 
     def _export_to(self, path: Path) -> int:
@@ -726,9 +835,18 @@ class ReportSession:
             position = 0
             while True:
                 with self._lock:
-                    if self.conn is None:
-                        raise MigrationError("原读事务已释放，无法完成迁出")
-                    rows = self._select(self.conn, position, self.store.batch_size)
+                    if self.closed or self.conn is None:
+                        raise MigrationCancelled("报表已关闭，迁出已取消")
+                    try:
+                        rows = self._select(
+                            self.conn, position, self.store.batch_size
+                        )
+                    except sqlite3.Error as exc:
+                        if self.closed:
+                            raise MigrationCancelled(
+                                "报表已关闭，迁出已取消"
+                            ) from exc
+                        raise
                 if not rows:
                     break
                 dst.executemany(

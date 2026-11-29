@@ -20,6 +20,8 @@ from flask import (
 from .db import (
     PAGE_SIZE,
     TOKEN_RE,
+    MigrationCancelled,
+    MigrationBusy,
     MigrationError,
     ReportSession,
     SessionGone,
@@ -114,6 +116,7 @@ def create_app(store: Store | None = None) -> Flask:
                     "report_gone.html",
                     title=session.title,
                     token=session.token,
+                    reason="closed",
                     wal_state=store.wal_state(),
                 ),
                 410,
@@ -153,8 +156,14 @@ def create_app(store: Store | None = None) -> Flask:
         finally:
             conn.close()
         equipment = store.list_equipment()
+        # Only finished snapshots are listed; ``.migrating-*`` working files
+        # are invisible here (and removed on startup if a crash left one).
         snapshot_files = sorted(
-            store.export_dir.glob("*.sqlite"),
+            (
+                p
+                for p in store.export_dir.glob("*.sqlite")
+                if TOKEN_RE.fullmatch(p.stem) is not None
+            ),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )[:10]
@@ -167,7 +176,7 @@ def create_app(store: Store | None = None) -> Flask:
                     "name": path.name,
                     "bytes": stat.st_size,
                     "mtime": utcnow_from_epoch(stat.st_mtime),
-                    "downloadable": TOKEN_RE.fullmatch(path.stem) is not None,
+                    "downloadable": True,
                 }
             )
         return render_template(
@@ -267,6 +276,16 @@ def create_app(store: Store | None = None) -> Flask:
     def report(token: str):
         session = store.get_session(token)
         if session is None:
+            if store.was_closed(token):
+                return (
+                    render_template(
+                        "report_gone.html",
+                        title="已关闭的报表",
+                        token=token,
+                        reason="closed",
+                    ),
+                    404,
+                )
             return (
                 render_template("report_gone.html", title="报表", token=token),
                 404,
@@ -291,10 +310,29 @@ def create_app(store: Store | None = None) -> Flask:
     def migrate(token: str):
         session = store.get_session(token)
         if session is None:
-            flash("报表不存在或已关闭", "error")
+            if store.was_closed(token):
+                flash("报表已关闭，无需迁出", "error")
+            else:
+                flash("报表不存在或已关闭", "error")
+            return redirect(url_for("index"))
+        if session.snapshot_path is not None:
+            flash("该报表的快照已经迁出，无需重复迁出。", "info")
+            return redirect(url_for("report", token=token, page=1))
+        if session.closed:
+            flash("报表已关闭，无需迁出", "error")
             return redirect(url_for("index"))
         try:
             path = session.migrate()
+        except MigrationCancelled:
+            flash(
+                f"迁出途中报表“{session.title}”已被关闭，本次迁出已取消，"
+                "未留下快照；原链接随即失效。",
+                "error",
+            )
+            return redirect(url_for("index"))
+        except MigrationBusy:
+            flash("该报表正在迁出，请稍候刷新查看结果。", "info")
+            return redirect(url_for("report", token=token, page=1))
         except MigrationError as exc:
             flash(
                 f"迁出失败：{exc}。报表继续使用原读事务，翻页与录入不受影响。",
@@ -322,7 +360,10 @@ def create_app(store: Store | None = None) -> Flask:
     def close_report(token: str):
         session = store.drop_session(token)
         if session is None:
-            flash("报表不存在或已关闭", "error")
+            if store.was_closed(token):
+                flash("报表已关闭", "info")
+            else:
+                flash("报表不存在或已关闭", "error")
         elif session.snapshot_path is not None:
             flash(
                 f"报表“{session.title}”已从值班列表移除；"
@@ -330,7 +371,10 @@ def create_app(store: Store | None = None) -> Flask:
                 "info",
             )
         else:
-            flash(f"已释放报表“{session.title}”的读事务。", "info")
+            flash(
+                f"已关闭并释放报表“{session.title}”的读事务，原链接已失效。",
+                "info",
+            )
         return redirect(url_for("index"))
 
     @app.get("/report/<token>/snapshot")
@@ -338,8 +382,11 @@ def create_app(store: Store | None = None) -> Flask:
         session = store.get_session(token)
         if session is None or session.snapshot_path is None:
             abort(404)
+        path = session.snapshot_path
+        if not path.is_file():
+            abort(404)
         return send_file(
-            session.snapshot_path,
+            path,
             as_attachment=True,
             download_name=f"report-{token[:8]}.sqlite",
             mimetype="application/vnd.sqlite3",

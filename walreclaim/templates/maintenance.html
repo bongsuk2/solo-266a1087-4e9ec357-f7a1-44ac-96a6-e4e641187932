@@ -62,16 +62,21 @@
         <td>{{ s.opened_at }}</td>
         <td>
           {% if s.migrated %}<span class="badge ok">已迁出</span>
+          {% elif s.migrating %}<span class="badge warn">正在迁出</span>
           {% elif s.in_tx %}<span class="badge warn">固定读事务</span>
           {% else %}<span class="badge">已关闭</span>{% endif %}
         </td>
         <td class="actions">
           {% if s.in_tx %}
           <form method="post" action="{{ url_for('migrate', token=s.token) }}" class="inline-form">
-            <button class="button small" type="submit">迁出</button>
+            <button class="button small" type="submit" {% if s.migrating %}disabled{% endif %}>迁出</button>
           </form>
           <form method="post" action="{{ url_for('close_report', token=s.token) }}" class="inline-form">
             <button class="button small ghost" type="submit">释放</button>
+          </form>
+          {% elif s.migrated %}
+          <form method="post" action="{{ url_for('close_report', token=s.token) }}" class="inline-form">
+            <button class="button small ghost" type="submit">移出列表</button>
           </form>
           {% endif %}
         </td>

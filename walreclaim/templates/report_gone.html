@@ -2,10 +2,18 @@
 {% block title %}报表不可用 · 采样库回收台{% endblock %}
 {% block content %}
 <section class="card empty-state">
+  {% if reason == 'closed' %}
+  <h1>报表已关闭</h1>
+  <p class="hint">
+    链接 <code>{{ token }}</code> 对应的报表已关闭，读事务已释放，
+    也没有可供恢复的迁出快照。
+  </p>
+  {% else %}
   <h1>报表不存在或已关闭</h1>
   <p class="hint">
     链接 <code>{{ token }}</code> 没有对应的打开会话，也没有可恢复的迁出快照。
   </p>
+  {% endif %}
   <p><a class="button primary" href="{{ url_for('index') }}">返回台账重新打开</a></p>
 </section>
 {% endblock %}
